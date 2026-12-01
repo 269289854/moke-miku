@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useState, useEffect, useMemo, useRef } from 'react';
+import { Suspense, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useServerStore } from '@/lib/store/server';
 import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
@@ -22,6 +22,10 @@ import { useToast } from '@/lib/toast';
 import { useLongPressRegistry } from '@/lib/long-press';
 import { Check, Download, ListChecks } from 'lucide-react';
 import { BookCoverFallback } from '@/components/book/BookCoverFallback';
+import { BackToTopButton } from '@/components/ui/BackToTopButton';
+import { FilterPinButton } from '@/components/ui/FilterPinButton';
+import { buildBrowseScopeKey } from '@/lib/browse-scroll';
+import { useBrowseStateStore, type SearchBrowseSnapshot } from '@/lib/store/browse-state';
 import { readMokeCacheState } from '@/lib/moke-cache';
 import { notifyStaleContent } from '@/lib/stale-notice';
 
@@ -50,22 +54,59 @@ function hasFormat(book: BookItem, filter: string) {
 function SearchContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { serverUrl, offlineMode } = useServerStore();
+  const { serverUrl, offlineMode, user } = useServerStore();
+  const scopeKey = buildBrowseScopeKey({
+    serverUrl,
+    offlineMode,
+    userId: user?.id ?? user?.username ?? null,
+  });
+  const urlQ = searchParams.get('q') || '';
+  const urlScopeParam = searchParams.get('scope');
   const searchScope = searchParams.get('scope') === 'shelf' ? 'shelf' : 'library';
-  const isShelfScope = searchScope === 'shelf';
+  const [initialSnapshot] = useState(() =>
+    useBrowseStateStore.getState().getScopedSearch<BookItem>(scopeKey),
+  );
+  const canRestoreFromSnapshot = Boolean(
+    initialSnapshot
+    && initialSnapshot.searched
+    && (
+      (!urlQ && urlScopeParam === null)
+      || (urlQ.trim() === initialSnapshot.query.trim() && searchScope === initialSnapshot.scope)
+    ),
+  );
+  const effectiveScope: 'library' | 'shelf' = canRestoreFromSnapshot && !urlQ && urlScopeParam === null
+    ? initialSnapshot!.scope
+    : searchScope;
+  const isShelfScope = effectiveScope === 'shelf';
   const isTauriApp = process.env.NEXT_PUBLIC_APP_PLATFORM === 'tauri';
-  const [query, setQuery] = useState(searchParams.get('q') || '');
-  const [results, setResults] = useState<BookItem[]>([]);
+  const [query, setQuery] = useState(
+    urlQ || (canRestoreFromSnapshot ? initialSnapshot!.query : ''),
+  );
+  const [results, setResults] = useState<BookItem[]>(
+    canRestoreFromSnapshot ? initialSnapshot!.results : [],
+  );
   const [loading, setLoading] = useState(false);
-  const [searched, setSearched] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<string>(FORMAT_FILTERS[0]);
+  const [searched, setSearched] = useState(canRestoreFromSnapshot);
+  const [activeFilter, setActiveFilter] = useState<string>(
+    canRestoreFromSnapshot ? initialSnapshot!.activeFilter : FORMAT_FILTERS[0],
+  );
   const viewMode = useViewPrefsStore((s) => s.searchViewMode);
   const setViewMode = useViewPrefsStore((s) => s.setSearchViewMode);
+  const filterBarPinned = useViewPrefsStore((s) => s.filterBarPinned);
+  const setFilterBarPinned = useViewPrefsStore((s) => s.setFilterBarPinned);
   const toast = useToast((s) => s.show);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchMode, setBatchMode] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; bookId: string } | null>(null);
   const lastSelectedIdRef = useRef<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollTopRef = useRef(canRestoreFromSnapshot ? initialSnapshot!.scrollTop : 0);
+  const pendingRestoreScrollRef = useRef<number | null>(
+    canRestoreFromSnapshot && initialSnapshot!.scrollTop > 0 ? initialSnapshot!.scrollTop : null,
+  );
+  const skipInitialSearchKeyRef = useRef<string | null>(
+    canRestoreFromSnapshot && urlQ ? `${searchScope}|${urlQ}` : null,
+  );
   // 请求序号：连续搜索 / URL 参数变化时，慢的旧响应不会覆盖新结果。
   const searchSeqRef = useRef(0);
 
@@ -90,8 +131,44 @@ function SearchContent() {
   }, [activeFilter, results, query]);
 
   useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (pendingRestoreScrollRef.current !== null && el.scrollTop === 0) return;
+      scrollTopRef.current = el.scrollTop;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (loading) return;
+    const targetTop = pendingRestoreScrollRef.current;
+    if (targetTop === null) return;
+    const el = scrollRef.current;
+    pendingRestoreScrollRef.current = null;
+    if (!el || targetTop <= 0) return;
+
+    el.scrollTop = targetTop;
+    scrollTopRef.current = targetTop;
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = targetTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [loading, filteredResults.length, viewMode]);
+
+  useEffect(() => {
     const q = searchParams.get('q');
+    const currentScope = searchParams.get('scope') === 'shelf' ? 'shelf' : 'library';
     if (q) {
+      const key = `${currentScope}|${q}`;
+      if (skipInitialSearchKeyRef.current === key) {
+        skipInitialSearchKeyRef.current = null;
+        return;
+      }
+      skipInitialSearchKeyRef.current = null;
       setQuery(q);
       handleSearch(q);
     }
@@ -101,6 +178,9 @@ function SearchContent() {
     const term = (q || query).trim();
     if (!term) return;
     const seq = ++searchSeqRef.current;
+    scrollTopRef.current = 0;
+    pendingRestoreScrollRef.current = null;
+    scrollRef.current?.scrollTo({ top: 0 });
     setLoading(true);
     setSearched(true);
     try {
@@ -239,6 +319,7 @@ function SearchContent() {
       }
       if (data.err === 'ok') {
         await invalidateBookReadCaches(serverUrl, id);
+        useBrowseStateStore.getState().markShelfDirty();
         setResults((prev) => prev.map((b) =>
           String(b.id) === id ? { ...b, state: { ...(b as any).state, wants: inShelf } } : b,
         ));
@@ -351,6 +432,7 @@ function SearchContent() {
       }
       if (succeeded.length > 0) {
         await Promise.all(succeeded.map((id) => invalidateBookReadCaches(serverUrl, id)));
+        useBrowseStateStore.getState().markShelfDirty();
         const done = new Set(succeeded);
         setResults((prev) => prev.map((b) =>
           done.has(String(b.id)) ? { ...b, state: { ...(b as any).state, wants: true } } : b,
@@ -388,13 +470,43 @@ function SearchContent() {
     return { ok, fail };
   };
 
+  const latestSnapshotRef = useRef<SearchBrowseSnapshot<BookItem> | null>(null);
+
+  useEffect(() => {
+    if (loading) {
+      latestSnapshotRef.current = null;
+      return;
+    }
+    const snapshot: SearchBrowseSnapshot<BookItem> = {
+      scopeKey,
+      scope: effectiveScope,
+      query: query.trim(),
+      results,
+      searched,
+      activeFilter,
+      scrollTop: scrollTopRef.current,
+    };
+    latestSnapshotRef.current = snapshot;
+    useBrowseStateStore.getState().saveSearch(snapshot);
+  }, [scopeKey, effectiveScope, loading, query, results, searched, activeFilter]);
+
+  useEffect(() => {
+    return () => {
+      if (!latestSnapshotRef.current) return;
+      useBrowseStateStore.getState().saveSearch({
+        ...latestSnapshotRef.current,
+        scrollTop: scrollTopRef.current,
+      });
+    };
+  }, []);
+
   return (
     <DesktopLayout>
-      <div className="flex h-full min-h-0 flex-col">
-        <header className="sticky top-0 z-10 flex shrink-0 flex-col gap-4 border-b border-amber-950/10 bg-[#fffdf8]/80 px-4 py-4 backdrop-blur-xl sm:px-6 md:flex-row md:items-center md:px-8 md:py-5">
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
+        <header className="flex flex-col gap-3 border-b border-amber-950/10 bg-[#fffdf8]/80 px-4 py-3 backdrop-blur-xl sm:px-6 md:flex-row md:items-center md:gap-4 md:px-8 md:py-5 dark:bg-background/80 eink:!bg-white">
           <div className="shrink-0">
             <p className="text-xs font-medium text-primary/80">{isShelfScope ? '当前书架' : '探索书库'}</p>
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{isShelfScope ? '搜索书架' : '搜索书库'}</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">{isShelfScope ? '搜索书架' : '搜索书库'}</h1>
           </div>
           <div className="hidden flex-1 md:block" />
 
@@ -424,18 +536,34 @@ function SearchContent() {
           </div>
         </header>
 
-        <div className="shrink-0 border-b border-amber-950/10 bg-white/35 px-4 py-3 backdrop-blur-sm sm:px-6 md:px-8">
-          <div className="flex flex-wrap gap-2 sm:gap-3">
-            {FORMAT_FILTERS.map((f) => (
-              <button key={f} onClick={() => setActiveFilter(f)}
-                className={`text-xs px-3 py-1.5 rounded-2xl border transition-colors ${activeFilter === f ? 'border-foreground text-foreground bg-muted' : 'border-border text-muted-foreground hover:text-foreground'}`}>
-                {f}
-              </button>
-            ))}
+        <div className={cn(
+          'z-20 border-b border-amber-950/10 px-3 py-2 transition-shadow sm:px-6 sm:py-3 md:px-8',
+          filterBarPinned
+            ? 'sticky top-0 bg-[#fffdf8]/90 backdrop-blur-xl shadow-[0_8px_24px_-18px_rgba(74,57,35,0.45)] dark:bg-background/90 eink:!bg-white eink:!shadow-none'
+            : 'relative bg-white/35 dark:bg-card/30',
+        )}>
+          <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto no-scrollbar sm:gap-3">
+              {FORMAT_FILTERS.map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => {
+                    setActiveFilter(f);
+                    scrollTopRef.current = 0;
+                    scrollRef.current?.scrollTo({ top: 0 });
+                  }}
+                  className={`shrink-0 text-xs px-3 py-1.5 rounded-2xl border transition-colors ${activeFilter === f ? 'border-foreground text-foreground bg-muted' : 'border-border text-muted-foreground hover:text-foreground'}`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+            <FilterPinButton pinned={filterBarPinned} onToggle={() => setFilterBarPinned(!filterBarPinned)} />
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6 md:px-8 md:py-8" style={{ maxWidth: '1400px' }}>
+        <div className="px-4 py-5 sm:px-6 md:px-8 md:py-8" style={{ maxWidth: '1400px' }}>
           {loading ? (
             <div className="flex items-center justify-center h-32">
               <div className="h-8 w-8 animate-spin rounded-full border-2 border-muted-foreground/20 border-t-primary" />
@@ -554,8 +682,9 @@ function SearchContent() {
             )}
           </div>
         ) : null}
+        </div>
       </div>
-      </div>
+      <BackToTopButton scrollContainerRef={scrollRef} elevated={batchMode} />
       <BatchActionBar
         batchMode={batchMode}
         selectedCount={selectedIds.size}

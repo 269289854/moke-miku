@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, BookOpen, Download, History, Send, Upload } from 'lucide-react';
 import { requestAnimatedBack } from '@/lib/native-back';
@@ -11,6 +11,9 @@ import { useServerStore } from '@/lib/store/server';
 import { cn, resolveServerAssetUrl } from '@/lib/utils';
 import { filterReadingStateBooks } from '@/lib/reading-state';
 import { AuthImage } from '@/components/ui/AuthImage';
+import { BackToTopButton } from '@/components/ui/BackToTopButton';
+import { buildBrowseScopeKey } from '@/lib/browse-scroll';
+import { useBrowseStateStore, type HistoryBrowseSnapshot } from '@/lib/store/browse-state';
 
 type HistoryType = 'reading' | 'finished' | 'read_history' | 'download_history' | 'push_history' | 'upload_history';
 
@@ -76,20 +79,52 @@ const emptyStateConfig: Record<HistoryType, { description: string; actionLabel: 
 
 export default function UserHistoryPage() {
   const router = useRouter();
-  const { serverUrl } = useServerStore();
-  const [activeTab, setActiveTab] = useState<HistoryType>('reading');
-  const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState('');
-  const [historyMap, setHistoryMap] = useState<Record<HistoryType, HistoryItem[]>>({
-    reading: [],
-    finished: [],
-    read_history: [],
-    download_history: [],
-    push_history: [],
-    upload_history: [],
+  const { serverUrl, offlineMode, user } = useServerStore();
+  const scopeKey = buildBrowseScopeKey({
+    serverUrl,
+    offlineMode,
+    userId: user?.id ?? user?.username ?? null,
   });
+  const [initialSnapshot] = useState(() =>
+    useBrowseStateStore.getState().getScopedHistory<HistoryItem>(scopeKey),
+  );
+  const [activeTab, setActiveTab] = useState<HistoryType>(
+    (initialSnapshot?.activeTab as HistoryType) || 'reading',
+  );
+  const [loading, setLoading] = useState(!initialSnapshot);
+  const [message, setMessage] = useState('');
+  const [historyMap, setHistoryMap] = useState<Record<HistoryType, HistoryItem[]>>(
+    (initialSnapshot?.historyMap as Record<HistoryType, HistoryItem[]>) ?? {
+      reading: [],
+      finished: [],
+      read_history: [],
+      download_history: [],
+      push_history: [],
+      upload_history: [],
+    },
+  );
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollTopRef = useRef(initialSnapshot?.scrollTop ?? 0);
+  const pendingRestoreScrollRef = useRef<number | null>(
+    initialSnapshot && initialSnapshot.scrollTop > 0 ? initialSnapshot.scrollTop : null,
+  );
+  const hasRestoredRef = useRef(Boolean(initialSnapshot));
+  const prevScopeKeyRef = useRef(scopeKey);
 
   useEffect(() => {
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    prevScopeKeyRef.current = scopeKey;
+    if (!scopeChanged && hasRestoredRef.current) {
+      hasRestoredRef.current = false;
+      return;
+    }
+    hasRestoredRef.current = false;
+    if (scopeChanged) {
+      scrollTopRef.current = 0;
+      pendingRestoreScrollRef.current = null;
+      scrollRef.current?.scrollTo({ top: 0 });
+    }
+
     const loadHistory = async () => {
       setLoading(true);
       setMessage('');
@@ -128,7 +163,63 @@ export default function UserHistoryPage() {
     };
 
     loadHistory();
-  }, [router, serverUrl]);
+  }, [router, scopeKey, serverUrl]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (pendingRestoreScrollRef.current !== null && el.scrollTop === 0) return;
+      scrollTopRef.current = el.scrollTop;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (loading) return;
+    const targetTop = pendingRestoreScrollRef.current;
+    if (targetTop === null) return;
+    const el = scrollRef.current;
+    pendingRestoreScrollRef.current = null;
+    if (!el || targetTop <= 0) return;
+
+    el.scrollTop = targetTop;
+    scrollTopRef.current = targetTop;
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = targetTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [loading, activeTab, historyMap]);
+
+  const latestSnapshotRef = useRef<HistoryBrowseSnapshot<HistoryItem> | null>(null);
+
+  useEffect(() => {
+    if (loading || Boolean(message)) {
+      latestSnapshotRef.current = null;
+      return;
+    }
+    const snapshot: HistoryBrowseSnapshot<HistoryItem> = {
+      scopeKey,
+      activeTab,
+      historyMap,
+      scrollTop: scrollTopRef.current,
+    };
+    latestSnapshotRef.current = snapshot;
+    useBrowseStateStore.getState().saveHistory(snapshot);
+  }, [scopeKey, loading, message, activeTab, historyMap]);
+
+  useEffect(() => {
+    return () => {
+      if (!latestSnapshotRef.current) return;
+      useBrowseStateStore.getState().saveHistory({
+        ...latestSnapshotRef.current,
+        scrollTop: scrollTopRef.current,
+      });
+    };
+  }, []);
 
   const currentItems = historyMap[activeTab];
   const totalCount = useMemo(
@@ -139,7 +230,7 @@ export default function UserHistoryPage() {
 
   return (
     <DesktopLayout>
-      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-5 sm:px-6 md:px-8 md:py-8">
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 py-5 sm:px-6 md:px-8 md:py-8">
         <div className="mx-auto" style={{ maxWidth: '1200px' }}>
         <div className="flex items-center gap-3 mb-8">
           <button
@@ -165,7 +256,11 @@ export default function UserHistoryPage() {
           {historyGroups.map(({ key, label, icon: Icon }) => (
             <button
               key={key}
-              onClick={() => setActiveTab(key)}
+              onClick={() => {
+                setActiveTab(key);
+                scrollTopRef.current = 0;
+                scrollRef.current?.scrollTo({ top: 0 });
+              }}
               className={cn(
                 'flex items-center gap-2 px-4 py-2 rounded-2xl border text-sm transition-all shadow-sm',
                 activeTab === key
@@ -237,6 +332,7 @@ export default function UserHistoryPage() {
         )}
       </div>
       </div>
+      <BackToTopButton scrollContainerRef={scrollRef} scrollKey={activeTab} />
     </DesktopLayout>
   );
 }

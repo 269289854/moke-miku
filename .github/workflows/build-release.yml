@@ -18,26 +18,67 @@ on:
       - '**.md'
       - '.vscode/**'
       - 'CODE_NEED/**'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target platform to build'
+        required: true
+        default: 'android'
+        type: choice
+        options:
+          - android
+          - all
+          - ubuntu
+          - windows
+      android_debug_sign:
+        description: 'Sign Android APK with a temporary debug keystore when release signing secrets are absent (ignored for v* tag releases)'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  select-platforms:
+    name: Select build platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Determine target matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ inputs.platform }}" in
+              android)
+                echo 'matrix=[{"platform":"android","os":"ubuntu-22.04"}]' >> "$GITHUB_OUTPUT"
+                ;;
+              ubuntu)
+                echo 'matrix=[{"platform":"ubuntu","os":"ubuntu-22.04"}]' >> "$GITHUB_OUTPUT"
+                ;;
+              windows)
+                echo 'matrix=[{"platform":"windows","os":"windows-latest"}]' >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo 'matrix=[{"platform":"ubuntu","os":"ubuntu-22.04"},{"platform":"windows","os":"windows-latest"},{"platform":"android","os":"ubuntu-22.04"}]' >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          else
+            echo 'matrix=[{"platform":"ubuntu","os":"ubuntu-22.04"},{"platform":"windows","os":"windows-latest"},{"platform":"android","os":"ubuntu-22.04"}]' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build on ${{ matrix.platform }}
+    needs: select-platforms
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: ubuntu
-            os: ubuntu-22.04
-          - platform: windows
-            os: windows-latest
-          - platform: android
-            os: ubuntu-22.04
+        include: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
 
     permissions:
       contents: write
@@ -227,6 +268,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        shell: bash
         run: |
           KEYSTORE_BASE64="${ANDROID_KEYSTORE_BASE64:-$ANDROID_KEY_BASE64}"
           KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-$ANDROID_KEY_PASSWORD}"
@@ -236,12 +278,28 @@ jobs:
               echo "Missing Android signing secrets." >&2
               exit 1
             fi
-            echo "::warning title=Unsigned Android build::Android signing secrets are not set; uploading an unsigned APK."
-            echo "ANDROID_SIGNING=false" >> "$GITHUB_ENV"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.android_debug_sign }}" = "false" ]; then
+              echo "::warning title=Unsigned Android build::Android signing secrets are not set and debug signing is disabled; uploading an unsigned APK."
+              echo "ANDROID_SIGNING=none" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::warning title=Debug-signed Android build::Android signing secrets are not set; signing with an ephemeral debug keystore for test installation."
+            echo "ANDROID_SIGNING=debug" >> "$GITHUB_ENV"
+            rm -f "$RUNNER_TEMP/android-debug.jks"
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/android-debug.jks" \
+              -storetype PKCS12 \
+              -alias moke-debug \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Moke Debug,O=Moke,C=CN"
             exit 0
           fi
 
-          echo "ANDROID_SIGNING=true" >> "$GITHUB_ENV"
+          echo "ANDROID_SIGNING=release" >> "$GITHUB_ENV"
           base64 -d <<< "$KEYSTORE_BASE64" > "$RUNNER_TEMP/android-release.jks"
 
       - name: Build Android APK
@@ -254,7 +312,7 @@ jobs:
       # deliberately a separate, explicit release step so the file uploaded below
       # cannot be mistaken for a release-ready APK.
       - name: Align, sign, and verify Android release APK
-        if: matrix.platform == 'android' && env.ANDROID_SIGNING == 'true'
+        if: matrix.platform == 'android' && env.ANDROID_SIGNING == 'release'
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -290,10 +348,41 @@ jobs:
           "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$RELEASE_APK"
           echo "ANDROID_RELEASE_APK=$RELEASE_APK" >> "$GITHUB_ENV"
 
-      # Without signing secrets (push/PR only), upload the unsigned APK under a
-      # name that cannot be mistaken for the release-ready one.
+      # For non-tag builds without release secrets, sign with the ephemeral debug
+      # keystore under an explicit debug-signed name so the APK can be installed
+      # directly on test devices without ever masquerading as a release build.
+      - name: Align, sign, and verify Android debug APK
+        if: matrix.platform == 'android' && env.ANDROID_SIGNING == 'debug'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          UNSIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/moke-debug-aligned.apk"
+          DEBUG_APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/moke-android-debug-signed.apk"
+
+          [ -f "$UNSIGNED_APK" ] || { echo "Expected unsigned APK not found: $UNSIGNED_APK" >&2; exit 1; }
+          [ -x "$BUILD_TOOLS/zipalign" ] || { echo "zipalign not found in $BUILD_TOOLS" >&2; exit 1; }
+          [ -x "$BUILD_TOOLS/apksigner" ] || { echo "apksigner not found in $BUILD_TOOLS" >&2; exit 1; }
+
+          "$BUILD_TOOLS/zipalign" -P 16 -f -v 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/android-debug.jks" \
+            --ks-key-alias moke-debug \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$DEBUG_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$DEBUG_APK"
+          "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$DEBUG_APK"
+          echo "ANDROID_RELEASE_APK=$DEBUG_APK" >> "$GITHUB_ENV"
+
+      # Without signing secrets and with debug signing disabled, upload the
+      # unsigned APK under a name that cannot be mistaken for a release-ready one.
       - name: Collect unsigned Android APK
-        if: matrix.platform == 'android' && env.ANDROID_SIGNING != 'true'
+        if: matrix.platform == 'android' && env.ANDROID_SIGNING == 'none'
         shell: bash
         run: |
           set -euo pipefail

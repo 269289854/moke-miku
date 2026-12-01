@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { useServerStore } from '@/lib/store/server';
 import { useRouter } from 'next/navigation';
 import { BookOpen, History, Search } from 'lucide-react';
@@ -22,6 +22,9 @@ import { useToast } from '@/lib/toast';
 import { useLongPressRegistry } from '@/lib/long-press';
 import { Check, Download, ListChecks } from 'lucide-react';
 import { BookCoverFallback } from '@/components/book/BookCoverFallback';
+import { BackToTopButton } from '@/components/ui/BackToTopButton';
+import { buildBrowseScopeKey, scrollElementToTop, subscribeScrollTopEvent } from '@/lib/browse-scroll';
+import { useBrowseStateStore, type ShelfBrowseSnapshot } from '@/lib/store/browse-state';
 import { readMokeCacheState } from '@/lib/moke-cache';
 import { notifyStaleContent } from '@/lib/stale-notice';
 
@@ -177,14 +180,22 @@ function BookCard({
 }
 
 export default function ShelfPage() {
-  const { serverUrl, offlineMode } = useServerStore();
+  const { serverUrl, offlineMode, user } = useServerStore();
   const router = useRouter();
   const toast = useToast((s) => s.show);
   const isTauriApp = process.env.NEXT_PUBLIC_APP_PLATFORM === 'tauri';
-  const [books, setBooks] = useState<BookItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [requiresLogin, setRequiresLogin] = useState(false);
-  const [shelfSearchQ, setShelfSearchQ] = useState('');
+  const scopeKey = buildBrowseScopeKey({
+    serverUrl,
+    offlineMode,
+    userId: user?.id ?? user?.username ?? null,
+  });
+  const [initialSnapshot] = useState(() =>
+    useBrowseStateStore.getState().getScopedShelf<BookItem>(scopeKey),
+  );
+  const [books, setBooks] = useState<BookItem[]>(initialSnapshot?.books ?? []);
+  const [loading, setLoading] = useState(!initialSnapshot);
+  const [requiresLogin, setRequiresLogin] = useState(initialSnapshot?.requiresLogin ?? false);
+  const [shelfSearchQ, setShelfSearchQ] = useState(initialSnapshot?.shelfSearchQ ?? '');
   const viewMode = useViewPrefsStore((s) => s.shelfViewMode);
   const setViewMode = useViewPrefsStore((s) => s.setShelfViewMode);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -192,6 +203,14 @@ export default function ShelfPage() {
   const [batchMode, setBatchMode] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; bookId: string } | null>(null);
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollTopRef = useRef(initialSnapshot?.scrollTop ?? 0);
+  const pendingRestoreScrollRef = useRef<number | null>(
+    initialSnapshot && initialSnapshot.scrollTop > 0 ? initialSnapshot.scrollTop : null,
+  );
+  const hasRestoredRef = useRef(Boolean(initialSnapshot));
+  const initialDirtyRef = useRef(Boolean(initialSnapshot?.dirty));
+  const prevScopeKeyRef = useRef(scopeKey);
   const loadBooksSeqRef = useRef(0);
 
   useEffect(() => {
@@ -206,18 +225,18 @@ export default function ShelfPage() {
     lastSelectedIdRef.current = null;
   }, [books.length, serverUrl]);
 
-  useEffect(() => {
-    loadBooks();
-  }, [offlineMode, serverUrl]);
-
-  const loadBooks = async () => {
+  const loadBooks = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent ?? false;
     const seq = ++loadBooksSeqRef.current;
-    setLoading(true);
-    setRequiresLogin(false);
+    if (!silent) {
+      setLoading(true);
+      setRequiresLogin(false);
+    }
     try {
       if (offlineMode) {
         const records = await listOfflineBooks(serverUrl || undefined);
         if (seq !== loadBooksSeqRef.current) return;
+        setRequiresLogin(false);
         setBooks(buildOfflineLibrary(records.filter((record) => record.inShelf === true)).map((record) => ({
           ...record,
           state: { download: 1 },
@@ -237,6 +256,7 @@ export default function ShelfPage() {
           setRequiresLogin(true);
           return;
         }
+        setRequiresLogin(false);
         setBooks(data.books || []);
       };
 
@@ -263,14 +283,103 @@ export default function ShelfPage() {
       await applyShelfResponse(res);
     } catch (error) {
       if (seq !== loadBooksSeqRef.current) return;
-      setBooks([]);
+      if (!silent) setBooks([]);
       toast(getErrorMessage(error, '书架加载失败，请检查服务器连接。'));
     } finally {
       if (seq === loadBooksSeqRef.current) {
         setLoading(false);
       }
     }
-  };
+  }, [offlineMode, serverUrl, toast]);
+
+  useEffect(() => {
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    prevScopeKeyRef.current = scopeKey;
+    if (scopeChanged) {
+      hasRestoredRef.current = false;
+      initialDirtyRef.current = false;
+      scrollTopRef.current = 0;
+      pendingRestoreScrollRef.current = null;
+      scrollRef.current?.scrollTo({ top: 0 });
+      void loadBooks();
+      return;
+    }
+
+    if (hasRestoredRef.current) {
+      hasRestoredRef.current = false;
+      if (initialDirtyRef.current) {
+        initialDirtyRef.current = false;
+        void loadBooks({ silent: true });
+      }
+      return;
+    }
+
+    void loadBooks();
+  }, [loadBooks, scopeKey]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (pendingRestoreScrollRef.current !== null && el.scrollTop === 0) return;
+      scrollTopRef.current = el.scrollTop;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (loading) return;
+    const targetTop = pendingRestoreScrollRef.current;
+    if (targetTop === null) return;
+    const el = scrollRef.current;
+    pendingRestoreScrollRef.current = null;
+    if (!el || targetTop <= 0) return;
+
+    el.scrollTop = targetTop;
+    scrollTopRef.current = targetTop;
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = targetTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [loading, books.length, viewMode]);
+
+  useEffect(() => {
+    return subscribeScrollTopEvent('/shelf', () => {
+      scrollElementToTop(scrollRef.current);
+    });
+  }, []);
+
+  const latestSnapshotRef = useRef<ShelfBrowseSnapshot<BookItem> | null>(null);
+
+  useEffect(() => {
+    if (loading) {
+      latestSnapshotRef.current = null;
+      return;
+    }
+    const snapshot: ShelfBrowseSnapshot<BookItem> = {
+      scopeKey,
+      books,
+      requiresLogin,
+      shelfSearchQ,
+      scrollTop: scrollTopRef.current,
+      dirty: false,
+    };
+    latestSnapshotRef.current = snapshot;
+    useBrowseStateStore.getState().saveShelf(snapshot);
+  }, [scopeKey, loading, books, requiresLogin, shelfSearchQ]);
+
+  useEffect(() => {
+    return () => {
+      if (!latestSnapshotRef.current) return;
+      useBrowseStateStore.getState().saveShelf({
+        ...latestSnapshotRef.current,
+        scrollTop: scrollTopRef.current,
+      });
+    };
+  }, []);
 
   // ── Selection ────────────────────────────────────────────────────────────
   const enterBatchMode = (firstId?: string) => {
@@ -472,15 +581,18 @@ export default function ShelfPage() {
 
   return (
     <DesktopLayout>
-      <div className="moke-shelf-bg flex min-h-screen flex-col bg-[radial-gradient(circle_at_top_left,rgba(184,149,106,0.18),transparent_32%),linear-gradient(180deg,#fffdf8_0%,#fbf9f2_44%,#f6f0e6_100%)]">
-        <header className="sticky top-0 z-10 shrink-0 border-b border-amber-950/10 bg-[#fffdf8]/80 px-4 py-4 backdrop-blur-xl sm:px-6 md:px-8 md:py-5">
-          <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between md:gap-6">
+      <div
+        ref={scrollRef}
+        className="moke-shelf-bg flex-1 min-h-0 overflow-y-auto no-scrollbar bg-[radial-gradient(circle_at_top_left,rgba(184,149,106,0.18),transparent_32%),linear-gradient(180deg,#fffdf8_0%,#fbf9f2_44%,#f6f0e6_100%)]"
+      >
+        <header className="border-b border-amber-950/10 bg-[#fffdf8]/80 px-4 py-3 backdrop-blur-xl sm:px-6 md:px-8 md:py-5 dark:bg-background/80 eink:!bg-white">
+          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between md:gap-6">
             <div>
               <div className="mb-1 flex items-center gap-2 text-xs font-medium text-primary/80">
                 <BookOpen className="h-3.5 w-3.5" />
                 <span>{books.length > 0 ? `${books.length} 本藏书` : '私人阅读空间'}</span>
               </div>
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground">我的书架</h1>
+              <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">我的书架</h1>
             </div>
             <div className="flex w-full flex-col gap-3 md:w-auto md:flex-row md:items-center">
               <div className="flex min-w-0 flex-1 items-center gap-2 md:w-[390px] md:flex-none">
@@ -519,7 +631,7 @@ export default function ShelfPage() {
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto no-scrollbar">
+        <div>
           {loading ? (
             <div className="flex items-center justify-center h-64">
               <div className="h-8 w-8 animate-spin rounded-full border-2 border-primary/20 border-t-primary" />
@@ -568,6 +680,7 @@ export default function ShelfPage() {
           )}
         </div>
       </div>
+      <BackToTopButton scrollContainerRef={scrollRef} elevated={batchMode} />
       <BatchActionBar
         batchMode={batchMode}
         selectedCount={selectedIds.size}

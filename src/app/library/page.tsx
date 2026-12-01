@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useRouter } from 'next/navigation';
 import { Search, ArrowLeft, Loader2 } from 'lucide-react';
@@ -26,6 +26,10 @@ import { useLongPressRegistry } from '@/lib/long-press';
 import { useToast } from '@/lib/toast';
 import { BookOpen, Check, Download, ListChecks, X } from 'lucide-react';
 import { BookCoverFallback } from '@/components/book/BookCoverFallback';
+import { BackToTopButton } from '@/components/ui/BackToTopButton';
+import { FilterPinButton } from '@/components/ui/FilterPinButton';
+import { buildBrowseScopeKey, scrollElementToTop, subscribeScrollTopEvent } from '@/lib/browse-scroll';
+import { useBrowseStateStore, type LibraryBrowseSnapshot } from '@/lib/store/browse-state';
 import { readMokeCacheState } from '@/lib/moke-cache';
 import { notifyStaleContent } from '@/lib/stale-notice';
 
@@ -94,19 +98,53 @@ const TAG_DROPDOWN_LIMIT = 12;
 const MORE_TAGS_VALUE = '__moke_more_tags__';
 
 export default function LibraryPage() {
-  const { serverUrl, offlineMode } = useServerStore();
+  const { serverUrl, offlineMode, user } = useServerStore();
   const router = useRouter();
   const isTauriApp = process.env.NEXT_PUBLIC_APP_PLATFORM === 'tauri';
+  const scopeKey = buildBrowseScopeKey({
+    serverUrl,
+    offlineMode,
+    userId: user?.id ?? user?.username ?? null,
+  });
 
   // Shared
-  const [activeTab, setActiveTab] = useState<'local' | 'online'>('local');
   const viewMode = useViewPrefsStore((s) => s.libraryViewMode);
   const setViewMode = useViewPrefsStore((s) => s.setLibraryViewMode);
   const libraryBrowseMode = useViewPrefsStore((s) => s.libraryBrowseMode);
   const setLibraryBrowseMode = useViewPrefsStore((s) => s.setLibraryBrowseMode);
   const librarySortOrder = useViewPrefsStore((s) => s.librarySortOrder);
   const setLibrarySortOrder = useViewPrefsStore((s) => s.setLibrarySortOrder);
-  const [searchQ, setSearchQ] = useState('');
+  const filterBarPinned = useViewPrefsStore((s) => s.filterBarPinned);
+  const setFilterBarPinned = useViewPrefsStore((s) => s.setFilterBarPinned);
+
+  const [initialSnapshot] = useState(() =>
+    useBrowseStateStore
+      .getState()
+      .getScopedLibrary<BookItem, NetworkSource, NetworkCategory, NetworkBook>(scopeKey),
+  );
+  const initialTab: 'local' | 'online' = offlineMode
+    ? 'local'
+    : (initialSnapshot?.activeTab ?? 'local');
+  const initialFormat = initialSnapshot?.selectedFormat ?? '全部';
+  const initialTag = initialSnapshot?.selectedTag ?? '全部';
+  const initialPage = initialSnapshot?.currentPage ?? 1;
+  const initialLocalFilterKey = JSON.stringify([
+    serverUrl,
+    offlineMode,
+    initialFormat,
+    initialTag,
+    librarySortOrder,
+    libraryBrowseMode,
+  ]);
+  const initialLocalQueryKey = `${initialLocalFilterKey}|${libraryBrowseMode === 'paged' ? initialPage : 0}`;
+  const hasRestoredLocal = Boolean(
+    initialSnapshot
+    && initialSnapshot.localQueryKey === initialLocalQueryKey
+    && (initialSnapshot.books.length > 0 || initialSnapshot.total === 0),
+  );
+
+  const [activeTab, setActiveTab] = useState<'local' | 'online'>(initialTab);
+  const [searchQ, setSearchQ] = useState(initialSnapshot?.searchQ ?? '');
   const toast = useToast((s) => s.show);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchMode, setBatchMode] = useState(false);
@@ -136,38 +174,61 @@ export default function LibraryPage() {
   }, [activeTab, serverUrl]);
 
   // Local tab state
-  const [books, setBooks] = useState<BookItem[]>([]);
-  const [localLoading, setLocalLoading] = useState(true);
-  const [selectedFormat, setSelectedFormat] = useState('全部');
-  const [selectedTag, setSelectedTag] = useState('全部');
-  const [tagOptions, setTagOptions] = useState<string[]>(['全部']);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [total, setTotal] = useState(0);
-  const [nextOffset, setNextOffset] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
+  const [books, setBooks] = useState<BookItem[]>(hasRestoredLocal ? initialSnapshot!.books : []);
+  const [localLoading, setLocalLoading] = useState(!hasRestoredLocal);
+  const [selectedFormat, setSelectedFormat] = useState(initialFormat);
+  const [selectedTag, setSelectedTag] = useState(initialTag);
+  const [tagOptions, setTagOptions] = useState<string[]>(
+    initialSnapshot?.tagOptions?.length ? initialSnapshot.tagOptions : ['全部'],
+  );
+  const [currentPage, setCurrentPage] = useState(initialPage);
+  const [total, setTotal] = useState(hasRestoredLocal ? initialSnapshot!.total : 0);
+  const [nextOffset, setNextOffset] = useState(hasRestoredLocal ? initialSnapshot!.nextOffset : 0);
+  const [hasMore, setHasMore] = useState(hasRestoredLocal ? initialSnapshot!.hasMore : false);
   const [localAppending, setLocalAppending] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const localScrollRef = useRef<HTMLDivElement>(null);
+  const onlineScrollRef = useRef<HTMLDivElement>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
   const localRequestAbortRef = useRef<AbortController | null>(null);
   const localRequestInFlightRef = useRef(false);
-  const lastLocalQueryKeyRef = useRef<string | null>(null);
+  const lastLocalQueryKeyRef = useRef<string | null>(hasRestoredLocal ? initialLocalFilterKey : null);
+  const loadedLocalQueryKeyRef = useRef<string | null>(hasRestoredLocal ? initialLocalQueryKey : null);
+  const localScrollTopRef = useRef(initialSnapshot?.localScrollTop ?? 0);
+  const onlineScrollTopRef = useRef(initialSnapshot?.onlineScrollTop ?? 0);
+  const pendingLocalRestoreRef = useRef<number | null>(
+    hasRestoredLocal && (initialSnapshot?.localScrollTop ?? 0) > 0 ? initialSnapshot!.localScrollTop : null,
+  );
+  const pendingOnlineRestoreRef = useRef<number | null>(
+    (initialSnapshot?.onlineScrollTop ?? 0) > 0 ? initialSnapshot!.onlineScrollTop : null,
+  );
+  const restoringLocalScrollRef = useRef(false);
+  const loadedTagsScopeRef = useRef<string | null>(
+    initialSnapshot && initialSnapshot.tagOptions.length > 1 ? scopeKey : null,
+  );
+  const prevScopeKeyRef = useRef(scopeKey);
   const pageSize = LIBRARY_BATCH_SIZE;
 
   // Online tab state
-  const [networkSources, setNetworkSources] = useState<NetworkSource[]>([]);
+  const [networkSources, setNetworkSources] = useState<NetworkSource[]>(initialSnapshot?.networkSources ?? []);
   const [networkSourcesLoading, setNetworkSourcesLoading] = useState(false);
-  const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null);
-  const [categories, setCategories] = useState<NetworkCategory[]>([]);
+  const [selectedSourceId, setSelectedSourceId] = useState<number | null>(initialSnapshot?.selectedSourceId ?? null);
+  const [categories, setCategories] = useState<NetworkCategory[]>(initialSnapshot?.categories ?? []);
   const [categoriesLoading, setCategoriesLoading] = useState(false);
-  const [selectedCategoryUrl, setSelectedCategoryUrl] = useState<string | null>(null);
-  const [networkBooks, setNetworkBooks] = useState<NetworkBook[]>([]);
+  const [selectedCategoryUrl, setSelectedCategoryUrl] = useState<string | null>(initialSnapshot?.selectedCategoryUrl ?? null);
+  const [networkBooks, setNetworkBooks] = useState<NetworkBook[]>(initialSnapshot?.networkBooks ?? []);
   const [networkBooksLoading, setNetworkBooksLoading] = useState(false);
-  const [networkPage, setNetworkPage] = useState(1);
-  const [networkSearchQ, setNetworkSearchQ] = useState('');
-  const [networkSearchMode, setNetworkSearchMode] = useState(false);
-  const [networkSearchResults, setNetworkSearchResults] = useState<NetworkBook[]>([]);
+  const [networkPage, setNetworkPage] = useState(initialSnapshot?.networkPage ?? 1);
+  const [networkSearchQ, setNetworkSearchQ] = useState(initialSnapshot?.networkSearchQ ?? '');
+  const [networkSearchMode, setNetworkSearchMode] = useState(initialSnapshot?.networkSearchMode ?? false);
+  const [networkSearchResults, setNetworkSearchResults] = useState<NetworkBook[]>(initialSnapshot?.networkSearchResults ?? []);
   const [networkSearchLoading, setNetworkSearchLoading] = useState(false);
+  const prevSelectedSourceIdRef = useRef<number | null>(initialSnapshot?.selectedSourceId ?? null);
+  const prevNetworkExploreKeyRef = useRef<string | null>(
+    initialSnapshot?.selectedSourceId != null && initialSnapshot?.selectedCategoryUrl
+      ? `${initialSnapshot.selectedSourceId}|${initialSnapshot.selectedCategoryUrl}|${initialSnapshot.networkPage}`
+      : null,
+  );
 
   // 请求序号：每个数据请求在发起时取号，回写 setState 前校验仍是当前最新，
   // 慢的旧请求即使后返回也不会覆盖新结果（翻页/切 tab/连搜/详情跳转的竞态保护）。
@@ -284,22 +345,63 @@ export default function LibraryPage() {
     }
   }, [librarySortOrder, offlineMode, pageSize, router, selectedFormat, selectedTag, serverUrl, toast]);
 
-  const localQueryKey = JSON.stringify([
+  const localFilterKey = JSON.stringify([
     serverUrl,
     offlineMode,
-    activeTab,
     selectedFormat,
     selectedTag,
     librarySortOrder,
     libraryBrowseMode,
   ]);
+  const localQueryKey = `${localFilterKey}|${libraryBrowseMode === 'paged' ? currentPage : 0}`;
+
+  // 切换服务器 / 账号 / 离线模式时重置已保留的浏览游标与在线书源缓存
+  useEffect(() => {
+    if (prevScopeKeyRef.current === scopeKey) return;
+    prevScopeKeyRef.current = scopeKey;
+    loadedLocalQueryKeyRef.current = null;
+    lastLocalQueryKeyRef.current = null;
+    localScrollTopRef.current = 0;
+    onlineScrollTopRef.current = 0;
+    pendingLocalRestoreRef.current = null;
+    pendingOnlineRestoreRef.current = null;
+    loadedTagsScopeRef.current = null;
+    prevSelectedSourceIdRef.current = null;
+    prevNetworkExploreKeyRef.current = null;
+    setNetworkSources([]);
+    setSelectedSourceId(null);
+    setCategories([]);
+    setSelectedCategoryUrl(null);
+    setNetworkBooks([]);
+    setNetworkPage(1);
+    setNetworkSearchMode(false);
+    setNetworkSearchResults([]);
+  }, [scopeKey]);
+
+  // Tab 间切换时自动安排恢复该 Tab 的上次滚动位置
+  const prevActiveTabRef = useRef(activeTab);
+  useEffect(() => {
+    if (prevActiveTabRef.current === activeTab) return;
+    prevActiveTabRef.current = activeTab;
+    if (activeTab === 'local') {
+      if (localScrollTopRef.current > 0) pendingLocalRestoreRef.current = localScrollTopRef.current;
+    } else if (onlineScrollTopRef.current > 0) {
+      pendingOnlineRestoreRef.current = onlineScrollTopRef.current;
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     if (activeTab !== 'local') return;
-    const queryChanged = lastLocalQueryKeyRef.current !== localQueryKey;
-    lastLocalQueryKeyRef.current = localQueryKey;
-    if (queryChanged && currentPage !== 1) {
+    const filterChanged = lastLocalQueryKeyRef.current !== localFilterKey;
+    lastLocalQueryKeyRef.current = localFilterKey;
+    if (filterChanged && currentPage !== 1) {
+      loadedLocalQueryKeyRef.current = null;
       setCurrentPage(1);
+      return;
+    }
+
+    if (loadedLocalQueryKeyRef.current === localQueryKey) {
+      setLocalLoading(false);
       return;
     }
 
@@ -307,6 +409,9 @@ export default function LibraryPage() {
     localRequestAbortRef.current?.abort();
     localRequestAbortRef.current = null;
     localRequestInFlightRef.current = false;
+    loadedLocalQueryKeyRef.current = localQueryKey;
+    localScrollTopRef.current = 0;
+    pendingLocalRestoreRef.current = null;
     setBooks([]);
     setTotal(0);
     setNextOffset(0);
@@ -321,12 +426,94 @@ export default function LibraryPage() {
     void loadBooks(offset, false);
 
     return () => {
+      const wasInFlight = localRequestInFlightRef.current;
       booksSeqRef.current += 1;
       localRequestAbortRef.current?.abort();
       localRequestAbortRef.current = null;
       localRequestInFlightRef.current = false;
+      if (wasInFlight) {
+        loadedLocalQueryKeyRef.current = null;
+      }
     };
-  }, [activeTab, currentPage, libraryBrowseMode, loadBooks, localQueryKey, pageSize]);
+  }, [activeTab, currentPage, libraryBrowseMode, loadBooks, localFilterKey, localQueryKey, pageSize]);
+
+  // 实时记录滚动容器位置（本地 / 在线）
+  useEffect(() => {
+    if (activeTab === 'local') {
+      const el = localScrollRef.current;
+      if (!el) return;
+      const onScroll = () => {
+        if (restoringLocalScrollRef.current) return;
+        if (pendingLocalRestoreRef.current !== null && el.scrollTop === 0) return;
+        localScrollTopRef.current = el.scrollTop;
+      };
+      el.addEventListener('scroll', onScroll, { passive: true });
+      return () => el.removeEventListener('scroll', onScroll);
+    }
+
+    const el = onlineScrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (pendingOnlineRestoreRef.current !== null && el.scrollTop === 0) return;
+      onlineScrollTopRef.current = el.scrollTop;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [activeTab, networkSearchMode]);
+
+  // 恢复本地书库滚动位置（在内容渲染后、连续滚动监听前尽量先对齐）
+  useLayoutEffect(() => {
+    if (activeTab !== 'local' || localLoading) return;
+    const targetTop = pendingLocalRestoreRef.current;
+    if (targetTop === null) return;
+    const el = localScrollRef.current;
+    pendingLocalRestoreRef.current = null;
+    if (!el || targetTop <= 0) return;
+
+    restoringLocalScrollRef.current = true;
+    el.scrollTop = targetTop;
+    localScrollTopRef.current = targetTop;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (localScrollRef.current) {
+        localScrollRef.current.scrollTop = targetTop;
+      }
+      raf2 = window.requestAnimationFrame(() => {
+        restoringLocalScrollRef.current = false;
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      restoringLocalScrollRef.current = false;
+    };
+  }, [activeTab, localLoading, books.length, viewMode]);
+
+  // 恢复在线书库滚动位置
+  useLayoutEffect(() => {
+    if (activeTab !== 'online' || networkBooksLoading || networkSearchLoading) return;
+    const targetTop = pendingOnlineRestoreRef.current;
+    if (targetTop === null) return;
+    const el = onlineScrollRef.current;
+    pendingOnlineRestoreRef.current = null;
+    if (!el || targetTop <= 0) return;
+
+    el.scrollTop = targetTop;
+    onlineScrollTopRef.current = targetTop;
+    const raf = window.requestAnimationFrame(() => {
+      if (onlineScrollRef.current) {
+        onlineScrollRef.current.scrollTop = targetTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTab, networkBooksLoading, networkSearchLoading, networkBooks.length, networkSearchResults.length, networkSearchMode, viewMode]);
+
+  // 再次点击当前激活的「书库」Tab 时回到顶部
+  useEffect(() => {
+    return subscribeScrollTopEvent('/library', () => {
+      scrollElementToTop(activeTab === 'local' ? localScrollRef.current : onlineScrollRef.current);
+    });
+  }, [activeTab]);
 
   useEffect(() => {
     if (
@@ -366,6 +553,10 @@ export default function LibraryPage() {
     };
 
     const handleScroll = () => {
+      if (restoringLocalScrollRef.current) {
+        previousScrollTop = getScrollMetrics().scrollTop;
+        return;
+      }
       const nextScrollTop = getScrollMetrics().scrollTop;
       if (nextScrollTop > previousScrollTop) scrolledDown = true;
       previousScrollTop = nextScrollTop;
@@ -388,8 +579,10 @@ export default function LibraryPage() {
 
   useEffect(() => {
     if (!serverUrl) return;
+    if (loadedTagsScopeRef.current === scopeKey && tagOptions.length > 1) return;
+    loadedTagsScopeRef.current = scopeKey;
     loadTags();
-  }, [serverUrl, offlineMode]);
+  }, [serverUrl, offlineMode, scopeKey]);
 
   const loadTags = async () => {
     if (offlineMode) {
@@ -418,20 +611,30 @@ export default function LibraryPage() {
   }, [activeTab, offlineMode]);
 
   useEffect(() => {
+    if (selectedSourceId === prevSelectedSourceIdRef.current) return;
+    prevSelectedSourceIdRef.current = selectedSourceId;
     if (selectedSourceId !== null) {
       setSelectedCategoryUrl(null);
       setCategories([]);
       setNetworkBooks([]);
+      prevNetworkExploreKeyRef.current = null;
+      onlineScrollTopRef.current = 0;
+      pendingOnlineRestoreRef.current = null;
       loadCategories(selectedSourceId);
     }
   }, [selectedSourceId]);
 
   useEffect(() => {
-    if (selectedCategoryUrl && selectedSourceId !== null) {
-      setNetworkBooks([]);
-      loadNetworkBooks(selectedCategoryUrl, networkPage);
-    }
-  }, [selectedCategoryUrl, networkPage]);
+    if (!selectedCategoryUrl || selectedSourceId === null) return;
+    const exploreKey = `${selectedSourceId}|${selectedCategoryUrl}|${networkPage}`;
+    if (prevNetworkExploreKeyRef.current === exploreKey) return;
+    prevNetworkExploreKeyRef.current = exploreKey;
+    setNetworkBooks([]);
+    onlineScrollTopRef.current = 0;
+    pendingOnlineRestoreRef.current = null;
+    onlineScrollRef.current?.scrollTo({ top: 0 });
+    loadNetworkBooks(selectedCategoryUrl, networkPage);
+  }, [selectedCategoryUrl, selectedSourceId, networkPage]);
 
   const loadNetworkSources = async () => {
     setNetworkSourcesLoading(true);
@@ -612,6 +815,7 @@ export default function LibraryPage() {
       const data = await res.json();
       if (data.err === 'ok') {
         await invalidateBookReadCaches(serverUrl, id);
+        useBrowseStateStore.getState().markShelfDirty();
         toast(`《${book.title}》已加入书架`);
       }
       else toast(data.msg || '加入失败');
@@ -633,6 +837,7 @@ export default function LibraryPage() {
       const data = await res.json();
       if (data.err === 'ok') {
         await invalidateBookReadCaches(serverUrl, id);
+        useBrowseStateStore.getState().markShelfDirty();
         toast(`《${book.title}》已移出书架`);
       }
       else toast(data.msg || '移出失败');
@@ -819,6 +1024,7 @@ export default function LibraryPage() {
         return result.status === 'fulfilled' && result.value?.err === 'ok';
       });
       await Promise.all(succeededIds.map((id) => invalidateBookReadCaches(serverUrl, id)));
+      if (succeededIds.length > 0) useBrowseStateStore.getState().markShelfDirty();
       exitBatchMode();
       if (ok > 0) toast(`已加入 ${ok} 本到书架`);
       if (fail > 0) toast(`${fail} 本加入失败`);
@@ -892,252 +1098,333 @@ export default function LibraryPage() {
 
   const searchPlaceholder = '搜索书籍';
 
+  const latestLibrarySnapshotRef = useRef<LibraryBrowseSnapshot<BookItem, NetworkSource, NetworkCategory, NetworkBook> | null>(null);
+
+  useEffect(() => {
+    const snapshot: LibraryBrowseSnapshot<BookItem, NetworkSource, NetworkCategory, NetworkBook> = {
+      scopeKey,
+      activeTab,
+      localQueryKey: localLoading ? '' : localQueryKey,
+      selectedFormat,
+      selectedTag,
+      tagOptions,
+      currentPage,
+      books,
+      total,
+      nextOffset,
+      hasMore,
+      searchQ,
+      localScrollTop: localScrollTopRef.current,
+      networkSources,
+      selectedSourceId,
+      categories,
+      selectedCategoryUrl,
+      networkBooks,
+      networkPage,
+      networkSearchQ,
+      networkSearchMode,
+      networkSearchResults,
+      onlineScrollTop: onlineScrollTopRef.current,
+    };
+    latestLibrarySnapshotRef.current = snapshot;
+    useBrowseStateStore.getState().saveLibrary(snapshot);
+  }, [
+    scopeKey,
+    activeTab,
+    localLoading,
+    localQueryKey,
+    selectedFormat,
+    selectedTag,
+    tagOptions,
+    currentPage,
+    books,
+    total,
+    nextOffset,
+    hasMore,
+    searchQ,
+    networkSources,
+    selectedSourceId,
+    categories,
+    selectedCategoryUrl,
+    networkBooks,
+    networkPage,
+    networkSearchQ,
+    networkSearchMode,
+    networkSearchResults,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (!latestLibrarySnapshotRef.current) return;
+      useBrowseStateStore.getState().saveLibrary({
+        ...latestLibrarySnapshotRef.current,
+        localScrollTop: localScrollTopRef.current,
+        onlineScrollTop: onlineScrollTopRef.current,
+      });
+    };
+  }, []);
+
+  const headerSection = (
+    <header className="flex flex-col gap-3 border-b border-amber-950/10 bg-[#fffdf8]/80 px-4 py-3 backdrop-blur-xl sm:px-6 md:flex-row md:items-center md:gap-4 md:px-8 md:py-5 dark:bg-background/80 eink:!bg-white">
+      <div className="shrink-0">
+        {activeTab === 'local' ? (
+          <>
+            <p className="text-xs font-medium text-primary/80">共 {total} 本藏书</p>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">全部藏书</h1>
+          </>
+        ) : (
+          <>
+            <p className="text-xs font-medium text-primary/80">在线书库</p>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">在线书库</h1>
+          </>
+        )}
+      </div>
+      <div className="hidden flex-1 md:block" />
+
+      <div className="flex w-full min-w-0 items-center gap-2 md:w-auto">
+        {/* Search — switches mode per tab */}
+        <div className="flex min-w-0 flex-1 items-center gap-2 md:w-[390px] md:flex-none">
+          <div className="relative min-w-0 flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+            <input
+              type="search"
+              placeholder={searchPlaceholder}
+              value={activeSearchQ}
+              onChange={(e) => setActiveSearchQ(e.target.value)}
+              onKeyDown={handleSearchKeyDown}
+              className="w-full h-10 pl-10 pr-3 text-sm rounded-2xl border border-amber-950/10 bg-white/70 text-foreground shadow-sm outline-none transition focus:border-primary/60 focus:bg-white"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={submitActiveSearch}
+            disabled={!activeSearchQ.trim() || (activeTab === 'online' && networkSearchLoading)}
+            className="h-10 shrink-0 rounded-2xl bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {activeTab === 'online' && networkSearchLoading ? '搜索中' : '搜索'}
+          </button>
+        </div>
+        <ViewModeToggle value={viewMode} onChange={setViewMode} className="ml-1 shrink-0" />
+      </div>
+    </header>
+  );
+
+  const tabsSection = (
+    <div className="relative border-b border-amber-950/10 bg-white/35 px-4 backdrop-blur-sm sm:px-6 md:px-8 dark:bg-card/35 eink:!bg-white">
+      <div className="flex items-center gap-8 relative">
+        <button
+          onClick={() => setActiveTab('local')}
+          className={cn('py-2.5 text-sm transition-colors duration-200 md:py-3', activeTab === 'local' ? 'text-foreground font-medium' : 'text-muted-foreground')}
+        >本地</button>
+        {!offlineMode && <button
+          onClick={() => setActiveTab('online')}
+          className={cn('py-2.5 text-sm transition-colors duration-200 md:py-3', activeTab === 'online' ? 'text-foreground font-medium' : 'text-muted-foreground')}
+        >在线</button>}
+        <div
+          className="absolute bottom-0 h-[2px] rounded-full bg-foreground transition-all duration-300 ease-out"
+          style={{ left: activeTab === 'local' ? '0' : '52px', width: '28px' }}
+        />
+      </div>
+    </div>
+  );
+
   return (
     <DesktopLayout>
-      {/* ── Header ── */}
-      <header className="sticky top-0 z-10 flex shrink-0 flex-col gap-4 border-b border-amber-950/10 bg-[#fffdf8]/80 px-4 py-4 backdrop-blur-xl sm:px-6 md:flex-row md:items-center md:px-8 md:py-5">
-        <div className="shrink-0">
-          {activeTab === 'local' ? (
-            <>
-              <p className="text-xs font-medium text-primary/80">共 {total} 本藏书</p>
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground">全部藏书</h1>
-            </>
-          ) : (
-            <>
-              <p className="text-xs font-medium text-primary/80">在线书库</p>
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground">在线书库</h1>
-            </>
-          )}
-        </div>
-        <div className="hidden flex-1 md:block" />
-
-        <div className="flex w-full min-w-0 items-center gap-2 md:w-auto">
-          {/* Search — switches mode per tab */}
-          <div className="flex min-w-0 flex-1 items-center gap-2 md:w-[390px] md:flex-none">
-            <div className="relative min-w-0 flex-1">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
-              <input
-                type="search"
-                placeholder={searchPlaceholder}
-                value={activeSearchQ}
-                onChange={(e) => setActiveSearchQ(e.target.value)}
-                onKeyDown={handleSearchKeyDown}
-                className="w-full h-10 pl-10 pr-3 text-sm rounded-2xl border border-amber-950/10 bg-white/70 text-foreground shadow-sm outline-none transition focus:border-primary/60 focus:bg-white"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={submitActiveSearch}
-              disabled={!activeSearchQ.trim() || (activeTab === 'online' && networkSearchLoading)}
-              className="h-10 shrink-0 rounded-2xl bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {activeTab === 'online' && networkSearchLoading ? '搜索中' : '搜索'}
-            </button>
-          </div>
-          <ViewModeToggle value={viewMode} onChange={setViewMode} className="ml-1 shrink-0" />
-        </div>
-      </header>
-
-      {/* ── Tabs ── */}
-      <div className="relative shrink-0 border-b border-amber-950/10 bg-white/35 px-4 backdrop-blur-sm sm:px-6 md:px-8">
-        <div className="flex items-center gap-8 relative">
-          <button
-            onClick={() => setActiveTab('local')}
-            className={cn('py-3 text-sm transition-colors duration-200', activeTab === 'local' ? 'text-foreground font-medium' : 'text-muted-foreground')}
-          >本地</button>
-          {!offlineMode && <button
-            onClick={() => setActiveTab('online')}
-            className={cn('py-3 text-sm transition-colors duration-200', activeTab === 'online' ? 'text-foreground font-medium' : 'text-muted-foreground')}
-          >在线</button>}
-          <div
-            className="absolute bottom-0 h-[2px] rounded-full bg-foreground transition-all duration-300 ease-out"
-            style={{ left: activeTab === 'local' ? '0' : '52px', width: '28px' }}
-          />
-        </div>
-      </div>
-
       {/* ══════════════════════════════════════════
           LOCAL TAB
       ══════════════════════════════════════════ */}
       {activeTab === 'local' ? (
         <>
-          <div className="shrink-0 border-b border-amber-950/10 bg-white/25 px-4 py-3 sm:px-6 md:px-8 md:py-4">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl app-card px-4 py-3 sm:flex-nowrap sm:overflow-x-auto sm:rounded-3xl md:gap-6">
-              <FilterSelect label="格式" value={selectedFormat} options={['全部', 'EPUB', 'PDF', 'MOBI', 'TXT', 'AZW3']} onChange={(v) => updateFilter('format', v)} />
-              <TagFilterSelect value={selectedTag} options={tagOptions} onChange={(v) => updateFilter('tag', v)} />
-              <div className="flex items-center gap-1.5">
-                <span className="shrink-0 text-xs text-muted-foreground">排序</span>
-                <Select
-                  value={librarySortOrder}
-                  onChange={updateLibrarySortOrder}
-                  minPanelWidth={168}
-                  aria-label={`入库顺序：${librarySortOrder === 'asc' ? '正序（最早入库）' : '倒序（最新入库）'}`}
-                  className="focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2"
-                  options={[
-                    { value: 'desc', label: '倒序（最新入库）' },
-                    { value: 'asc', label: '正序（最早入库）' },
-                  ]}
-                />
-              </div>
-              <div role="group" aria-label="书库浏览方式" className="flex shrink-0 items-center rounded-lg border border-amber-950/10 bg-white/65 p-1 shadow-sm">
-                {([
-                  ['continuous', '连续滚动'],
-                  ['paged', '分页'],
-                ] as const).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    aria-pressed={libraryBrowseMode === mode}
-                    onClick={() => updateLibraryBrowseMode(mode)}
-                    className={cn(
-                      'h-7 whitespace-nowrap rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2',
-                      libraryBrowseMode === mode
-                        ? 'bg-background font-medium text-foreground shadow-sm eink:!bg-black eink:!text-white'
-                        : 'text-muted-foreground hover:bg-muted hover:text-foreground eink:!bg-white eink:!text-black',
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
+          <div ref={localScrollRef} className="flex-1 min-h-0 overflow-auto">
+            {headerSection}
+            {tabsSection}
+
+            <div className={cn(
+              'z-20 border-b border-amber-950/10 px-3 py-2 transition-shadow sm:px-6 md:px-8 md:py-3',
+              filterBarPinned
+                ? 'sticky top-0 bg-[#fffdf8]/90 backdrop-blur-xl shadow-[0_8px_24px_-18px_rgba(74,57,35,0.45)] dark:bg-background/90 eink:!bg-white eink:!shadow-none'
+                : 'relative bg-white/25 dark:bg-card/20',
+            )}>
+              <div className="flex items-center gap-2 rounded-2xl app-card px-3 py-2 sm:rounded-3xl sm:px-4 sm:py-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-x-3 gap-y-2 overflow-x-auto no-scrollbar md:gap-5">
+                  <FilterSelect label="格式" value={selectedFormat} options={['全部', 'EPUB', 'PDF', 'MOBI', 'TXT', 'AZW3']} onChange={(v) => updateFilter('format', v)} />
+                  <TagFilterSelect value={selectedTag} options={tagOptions} onChange={(v) => updateFilter('tag', v)} />
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="shrink-0 text-xs text-muted-foreground">排序</span>
+                    <Select
+                      value={librarySortOrder}
+                      onChange={updateLibrarySortOrder}
+                      minPanelWidth={168}
+                      aria-label={`入库顺序：${librarySortOrder === 'asc' ? '正序（最早入库）' : '倒序（最新入库）'}`}
+                      className="focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2"
+                      options={[
+                        { value: 'desc', label: '倒序（最新入库）' },
+                        { value: 'asc', label: '正序（最早入库）' },
+                      ]}
+                    />
+                  </div>
+                  <div role="group" aria-label="书库浏览方式" className="flex shrink-0 items-center rounded-lg border border-amber-950/10 bg-white/65 p-1 shadow-sm">
+                    {([
+                      ['continuous', '连续滚动'],
+                      ['paged', '分页'],
+                    ] as const).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={libraryBrowseMode === mode}
+                        onClick={() => updateLibraryBrowseMode(mode)}
+                        className={cn(
+                          'h-7 whitespace-nowrap rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2',
+                          libraryBrowseMode === mode
+                            ? 'bg-background font-medium text-foreground shadow-sm eink:!bg-black eink:!text-white'
+                            : 'text-muted-foreground hover:bg-muted hover:text-foreground eink:!bg-white eink:!text-black',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <FilterPinButton pinned={filterBarPinned} onToggle={() => setFilterBarPinned(!filterBarPinned)} />
               </div>
             </div>
-          </div>
 
-          <div ref={localScrollRef} className="flex-1 min-h-0 overflow-auto px-4 py-5 sm:px-6 md:px-8 md:py-8">
-            {localLoading ? (
-              <div className="flex items-center justify-center h-64">
-                <div className="h-8 w-8 animate-spin rounded-full border-2 border-muted-foreground/20 border-t-primary" />
-              </div>
-            ) : books.length === 0 ? (
-              <div className="rounded-[28px] app-glass px-5 py-12 text-center sm:rounded-[32px] sm:px-8 sm:py-16">
-                <p className="text-lg font-semibold text-foreground">没有找到匹配的书籍</p>
-                <p className="mt-2 text-sm text-muted-foreground">可以调整格式或分类筛选条件后再试。</p>
-              </div>
-            ) : viewMode === 'rows' ? (
-              <BookTable
-                key={libraryBrowseMode + '-' + librarySortOrder}
-                books={books as BookRow[]}
-                batchMode={batchMode}
-                selectedIds={selectedIds}
-                onToggleSelect={toggleSelect}
-                onContextAction={openContextMenu}
-                paged={libraryBrowseMode === 'paged' && totalPages > 1}
-                onSortChange={() => {
-                  if (libraryBrowseMode === 'paged') setCurrentPage(1);
-                }}
-              />
-            ) : (
-              <div className={cn('rounded-[24px] app-card p-2 sm:rounded-[30px] sm:p-4', viewMode === 'grid' ? 'grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 sm:gap-x-4 sm:gap-y-7 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6' : 'grid grid-cols-1 gap-1 lg:grid-cols-2 lg:gap-4')}>
-                {books.map((book, index) => {
-                  const authorName = book.author || book.authors?.[0]?.name || '';
-                  const bookId = String(book.id);
-                  const coverUrl = resolveServerAssetUrl(serverUrl, book.img || book.thumb);
-                  const selected = selectedIds.has(bookId);
-                  // Build interaction handlers: batch mode toggles selection; otherwise
-                  // right-click / long-press opens the context menu.
-                  const cardHandlers = batchMode
-                    ? {
-                        onClick: (e: React.MouseEvent) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          toggleSelect(bookId, { shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey });
-                        },
-                        onContextMenu: (e: React.MouseEvent) => {
-                          e.preventDefault();
-                          toggleSelect(bookId, { shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey });
-                        },
-                      }
-                    : makeLongPressHandlers(bookId, openContextMenu);
-                  return viewMode === 'grid' ? (
-                    <Link key={bookId} href={`/detail?id=${bookId}`} {...cardHandlers} className={`book-card-motion group relative flex flex-col gap-3 rounded-[22px] p-2.5 transition-all duration-300 hover:bg-white/65 hover:shadow-[0_18px_45px_-30px_rgba(74,57,35,0.65)] ${selected ? 'ring-2 ring-primary/60 bg-white/70' : batchMode ? 'cursor-pointer' : ''}`}>
-                      <div className="book-cover-motion relative w-full overflow-hidden rounded-[18px] bg-white book-cover-shadow ring-1 ring-black/5 transition-all duration-300 ease-out group-hover:-translate-y-1.5" style={{ aspectRatio: '2/3' }}>
-                        {coverUrl ? (
-                          <AuthImage
-                            thumb
-                            src={coverUrl}
-                            alt={book.title}
-                            className="book-cover-media w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                            loading={index === 0 ? 'eager' : 'lazy'}
-                            fetchPriority={index === 0 ? 'high' : 'auto'}
-                            fallback={
-                              <BookCoverFallback title={book.title} seed={bookId} className="book-cover-media" textClassName="text-2xl" />
-                            }
-                          />
-                        ) : (
-                          <BookCoverFallback title={book.title} seed={bookId} className="book-cover-media" textClassName="text-2xl" />
-                        )}
-                        <div className="absolute inset-x-0 top-0 h-1/3 bg-gradient-to-b from-white/18 to-transparent opacity-80" />
-                        <div className="absolute inset-y-0 left-0 w-[10%] bg-gradient-to-r from-black/18 via-black/4 to-transparent mix-blend-multiply" />
-                        <div className={`absolute top-2 right-2 z-10 w-5 h-5 rounded-full flex items-center justify-center shadow-sm transition-all duration-200 ease-out ${batchMode ? 'opacity-100' : 'opacity-0 scale-50 pointer-events-none'}`}>
-                          <span className={`flex items-center justify-center w-5 h-5 rounded-full transition-all duration-150 ${selected ? 'bg-primary text-primary-foreground scale-100' : 'bg-white/70 border-2 border-muted-foreground/30 scale-90'}`}>
+            <div className="px-4 py-4 sm:px-6 sm:py-5 md:px-8 md:py-8">
+              {localLoading ? (
+                <div className="flex items-center justify-center h-64">
+                  <div className="h-8 w-8 animate-spin rounded-full border-2 border-muted-foreground/20 border-t-primary" />
+                </div>
+              ) : books.length === 0 ? (
+                <div className="rounded-[28px] app-glass px-5 py-12 text-center sm:rounded-[32px] sm:px-8 sm:py-16">
+                  <p className="text-lg font-semibold text-foreground">没有找到匹配的书籍</p>
+                  <p className="mt-2 text-sm text-muted-foreground">可以调整格式或分类筛选条件后再试。</p>
+                </div>
+              ) : viewMode === 'rows' ? (
+                <BookTable
+                  key={libraryBrowseMode + '-' + librarySortOrder}
+                  books={books as BookRow[]}
+                  batchMode={batchMode}
+                  selectedIds={selectedIds}
+                  onToggleSelect={toggleSelect}
+                  onContextAction={openContextMenu}
+                  paged={libraryBrowseMode === 'paged' && totalPages > 1}
+                  onSortChange={() => {
+                    if (libraryBrowseMode === 'paged') setCurrentPage(1);
+                  }}
+                />
+              ) : (
+                <div className={cn('rounded-[24px] app-card p-2 sm:rounded-[30px] sm:p-4', viewMode === 'grid' ? 'grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 sm:gap-x-4 sm:gap-y-7 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6' : 'grid grid-cols-1 gap-1 lg:grid-cols-2 lg:gap-4')}>
+                  {books.map((book, index) => {
+                    const authorName = book.author || book.authors?.[0]?.name || '';
+                    const bookId = String(book.id);
+                    const coverUrl = resolveServerAssetUrl(serverUrl, book.img || book.thumb);
+                    const selected = selectedIds.has(bookId);
+                    // Build interaction handlers: batch mode toggles selection; otherwise
+                    // right-click / long-press opens the context menu.
+                    const cardHandlers = batchMode
+                      ? {
+                          onClick: (e: React.MouseEvent) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            toggleSelect(bookId, { shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey });
+                          },
+                          onContextMenu: (e: React.MouseEvent) => {
+                            e.preventDefault();
+                            toggleSelect(bookId, { shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey });
+                          },
+                        }
+                      : makeLongPressHandlers(bookId, openContextMenu);
+                    return viewMode === 'grid' ? (
+                      <Link key={bookId} href={`/detail?id=${bookId}`} {...cardHandlers} className={`book-card-motion group relative flex flex-col gap-3 rounded-[22px] p-2.5 transition-all duration-300 hover:bg-white/65 hover:shadow-[0_18px_45px_-30px_rgba(74,57,35,0.65)] ${selected ? 'ring-2 ring-primary/60 bg-white/70' : batchMode ? 'cursor-pointer' : ''}`}>
+                        <div className="book-cover-motion relative w-full overflow-hidden rounded-[18px] bg-white book-cover-shadow ring-1 ring-black/5 transition-all duration-300 ease-out group-hover:-translate-y-1.5" style={{ aspectRatio: '2/3' }}>
+                          {coverUrl ? (
+                            <AuthImage
+                              thumb
+                              src={coverUrl}
+                              alt={book.title}
+                              className="book-cover-media w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                              loading={index === 0 ? 'eager' : 'lazy'}
+                              fetchPriority={index === 0 ? 'high' : 'auto'}
+                              fallback={
+                                <BookCoverFallback title={book.title} seed={bookId} className="book-cover-media" textClassName="text-2xl" />
+                              }
+                            />
+                          ) : (
+                            <BookCoverFallback title={book.title} seed={bookId} className="book-cover-media" textClassName="text-2xl" />
+                          )}
+                          <div className="absolute inset-x-0 top-0 h-1/3 bg-gradient-to-b from-white/18 to-transparent opacity-80" />
+                          <div className="absolute inset-y-0 left-0 w-[10%] bg-gradient-to-r from-black/18 via-black/4 to-transparent mix-blend-multiply" />
+                          <div className={`absolute top-2 right-2 z-10 w-5 h-5 rounded-full flex items-center justify-center shadow-sm transition-all duration-200 ease-out ${batchMode ? 'opacity-100' : 'opacity-0 scale-50 pointer-events-none'}`}>
+                            <span className={`flex items-center justify-center w-5 h-5 rounded-full transition-all duration-150 ${selected ? 'bg-primary text-primary-foreground scale-100' : 'bg-white/70 border-2 border-muted-foreground/30 scale-90'}`}>
+                              {selected && <span className="text-[10px] font-bold">✓</span>}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex flex-col gap-0.5 px-0.5">
+                          <span className="book-title-motion text-sm font-semibold truncate text-foreground">{book.title}</span>
+                          {authorName && <span className="text-xs truncate text-muted-foreground">{authorName}</span>}
+                        </div>
+                      </Link>
+                    ) : (
+                      <Link key={bookId} href={`/detail?id=${bookId}`} {...cardHandlers} className={`book-list-motion group flex min-w-0 items-center gap-3 rounded-2xl border border-transparent px-2 py-3 transition-all hover:border-amber-950/10 hover:bg-white/70 hover:shadow-sm sm:gap-4 sm:px-3 sm:py-4 ${selected ? 'bg-white/70 ring-1 ring-primary/40' : batchMode ? 'cursor-pointer' : ''}`}>
+                        <div className={`overflow-hidden shrink-0 transition-[width,opacity] duration-200 ease-out ${batchMode ? 'w-5 opacity-100' : 'w-0 opacity-0'}`}>
+                          <div className={`w-5 h-5 rounded-full flex items-center justify-center transition-all duration-150 ${selected ? 'bg-primary text-primary-foreground scale-100' : 'border-2 border-muted-foreground/30 scale-90'}`}>
                             {selected && <span className="text-[10px] font-bold">✓</span>}
-                          </span>
+                          </div>
                         </div>
-                      </div>
-                      <div className="flex flex-col gap-0.5 px-0.5">
-                        <span className="book-title-motion text-sm font-semibold truncate text-foreground">{book.title}</span>
-                        {authorName && <span className="text-xs truncate text-muted-foreground">{authorName}</span>}
-                      </div>
-                    </Link>
+                        <div className="book-list-cover-motion h-[72px] w-12 rounded-md overflow-hidden shadow-card shrink-0 flex items-center justify-center relative sm:h-[84px] sm:w-14">
+                          {coverUrl ? (
+                            <AuthImage
+                              thumb
+                              src={coverUrl}
+                              alt={book.title}
+                              className="w-full h-full object-cover"
+                              loading={index === 0 ? 'eager' : 'lazy'}
+                              fetchPriority={index === 0 ? 'high' : 'auto'}
+                              fallback={
+                                <BookCoverFallback title={book.title} seed={bookId} textClassName="text-xs" />
+                              }
+                            />
+                          ) : (
+                            <BookCoverFallback title={book.title} seed={bookId} textClassName="text-xs" />
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <p className="book-title-motion line-clamp-2 text-sm font-semibold leading-5 text-foreground">{book.title}</p>
+                          {authorName && <p className="text-xs text-muted-foreground truncate">{authorName}</p>}
+                        </div>
+                        <span className="shrink-0 rounded-md border border-border/40 bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{book.files?.[0]?.format?.toUpperCase() || 'EPUB'}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              )}
+              {libraryBrowseMode === 'continuous' && books.length > 0 && (
+                <div ref={loadMoreSentinelRef} className="flex min-h-16 items-center justify-center pt-5 text-sm tabular-nums text-muted-foreground" aria-live="polite">
+                  {localAppending ? (
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      已加载 {books.length} / {total}
+                    </span>
+                  ) : loadMoreError ? (
+                    <div className="flex max-w-full flex-wrap items-center justify-center gap-2 text-center">
+                      <span>{loadMoreError}</span>
+                      <button
+                        type="button"
+                        onClick={() => void loadBooks(nextOffset, true)}
+                        className="rounded-md border border-border bg-background px-3 py-1.5 text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2"
+                      >
+                        重试加载
+                      </button>
+                    </div>
+                  ) : hasMore ? (
+                    <span>已加载 {books.length} / {total}</span>
                   ) : (
-                    <Link key={bookId} href={`/detail?id=${bookId}`} {...cardHandlers} className={`book-list-motion group flex min-w-0 items-center gap-3 rounded-2xl border border-transparent px-2 py-3 transition-all hover:border-amber-950/10 hover:bg-white/70 hover:shadow-sm sm:gap-4 sm:px-3 sm:py-4 ${selected ? 'bg-white/70 ring-1 ring-primary/40' : batchMode ? 'cursor-pointer' : ''}`}>
-                      <div className={`overflow-hidden shrink-0 transition-[width,opacity] duration-200 ease-out ${batchMode ? 'w-5 opacity-100' : 'w-0 opacity-0'}`}>
-                        <div className={`w-5 h-5 rounded-full flex items-center justify-center transition-all duration-150 ${selected ? 'bg-primary text-primary-foreground scale-100' : 'border-2 border-muted-foreground/30 scale-90'}`}>
-                          {selected && <span className="text-[10px] font-bold">✓</span>}
-                        </div>
-                      </div>
-                      <div className="book-list-cover-motion h-[72px] w-12 rounded-md overflow-hidden shadow-card shrink-0 flex items-center justify-center relative sm:h-[84px] sm:w-14">
-                        {coverUrl ? (
-                          <AuthImage
-                            thumb
-                            src={coverUrl}
-                            alt={book.title}
-                            className="w-full h-full object-cover"
-                            loading={index === 0 ? 'eager' : 'lazy'}
-                            fetchPriority={index === 0 ? 'high' : 'auto'}
-                            fallback={
-                              <BookCoverFallback title={book.title} seed={bookId} textClassName="text-xs" />
-                            }
-                          />
-                        ) : (
-                          <BookCoverFallback title={book.title} seed={bookId} textClassName="text-xs" />
-                        )}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <p className="book-title-motion line-clamp-2 text-sm font-semibold leading-5 text-foreground">{book.title}</p>
-                        {authorName && <p className="text-xs text-muted-foreground truncate">{authorName}</p>}
-                      </div>
-                      <span className="shrink-0 rounded-md border border-border/40 bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{book.files?.[0]?.format?.toUpperCase() || 'EPUB'}</span>
-                    </Link>
-                  );
-                })}
-              </div>
-            )}
-            {libraryBrowseMode === 'continuous' && books.length > 0 && (
-              <div ref={loadMoreSentinelRef} className="flex min-h-16 items-center justify-center pt-5 text-sm tabular-nums text-muted-foreground" aria-live="polite">
-                {localAppending ? (
-                  <span className="inline-flex items-center gap-2">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    已加载 {books.length} / {total}
-                  </span>
-                ) : loadMoreError ? (
-                  <div className="flex max-w-full flex-wrap items-center justify-center gap-2 text-center">
-                    <span>{loadMoreError}</span>
-                    <button
-                      type="button"
-                      onClick={() => void loadBooks(nextOffset, true)}
-                      className="rounded-md border border-border bg-background px-3 py-1.5 text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2"
-                    >
-                      重试加载
-                    </button>
-                  </div>
-                ) : hasMore ? (
-                  <span>已加载 {books.length} / {total}</span>
-                ) : (
-                  <span>已加载全部，共 {books.length} 本</span>
-                )}
-              </div>
-            )}
+                    <span>已加载全部，共 {books.length} 本</span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {libraryBrowseMode === 'paged' && totalPages > 1 && (
@@ -1160,86 +1447,96 @@ export default function LibraryPage() {
         /* ══════════════════════════════════════════
             ONLINE TAB
         ══════════════════════════════════════════ */
-        <div className="flex-1 min-h-0 overflow-auto flex flex-col">
+        <>
+          <div ref={onlineScrollRef} className="flex-1 min-h-0 overflow-auto">
+            {headerSection}
+            {tabsSection}
 
-          {/* ── Filter bar (书源 + 分类，与本地书库样式一致) ── */}
-          {!networkSearchMode && (
-            <div className="shrink-0 border-b border-amber-950/10 bg-white/25 px-4 py-3 sm:px-6 md:px-8 md:py-4">
-              <div className="flex items-center gap-4 overflow-x-auto rounded-3xl app-card px-4 py-3 md:gap-6">
-                {/* 书源选择 */}
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs shrink-0 text-muted-foreground">书源</span>
-                  <Select
-                    value={selectedSourceId === null ? '' : String(selectedSourceId)}
-                    onChange={(v) => {
-                      setSelectedSourceId(v === '' ? null : Number(v));
-                      setNetworkPage(1);
-                    }}
-                    options={[
-                      { value: '', label: '请选择书源' },
-                      ...networkSources.map((s) => ({ value: String(s.id), label: s.name })),
-                    ]}
-                    loading={networkSourcesLoading}
-                  />
+            {/* ── Filter bar (书源 + 分类，与本地书库样式一致) ── */}
+            {!networkSearchMode && (
+              <div className={cn(
+                'z-20 border-b border-amber-950/10 px-3 py-2 transition-shadow sm:px-6 md:px-8 md:py-3',
+                filterBarPinned
+                  ? 'sticky top-0 bg-[#fffdf8]/90 backdrop-blur-xl shadow-[0_8px_24px_-18px_rgba(74,57,35,0.45)] dark:bg-background/90 eink:!bg-white eink:!shadow-none'
+                  : 'relative bg-white/25 dark:bg-card/20',
+              )}>
+                <div className="flex items-center gap-2 rounded-2xl app-card px-3 py-2 sm:rounded-3xl sm:px-4 sm:py-2.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto no-scrollbar md:gap-5">
+                    {/* 书源选择 */}
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span className="text-xs shrink-0 text-muted-foreground">书源</span>
+                      <Select
+                        value={selectedSourceId === null ? '' : String(selectedSourceId)}
+                        onChange={(v) => {
+                          setSelectedSourceId(v === '' ? null : Number(v));
+                          setNetworkPage(1);
+                        }}
+                        options={[
+                          { value: '', label: '请选择书源' },
+                          ...networkSources.map((s) => ({ value: String(s.id), label: s.name })),
+                        ]}
+                        loading={networkSourcesLoading}
+                      />
+                    </div>
+
+                    {/* 分类选择，仅在选择书源后出现 */}
+                    {selectedSourceId !== null && (
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="text-xs shrink-0 text-muted-foreground">分类</span>
+                        <Select
+                          value={selectedCategoryUrl ?? ''}
+                          onChange={(v) => {
+                            setSelectedCategoryUrl(v === '' ? null : v);
+                            setNetworkPage(1);
+                          }}
+                          options={[
+                            { value: '', label: '请选择分类' },
+                            ...categories.map((c) => ({ value: c.url, label: c.name })),
+                          ]}
+                          loading={categoriesLoading}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <FilterPinButton pinned={filterBarPinned} onToggle={() => setFilterBarPinned(!filterBarPinned)} />
+                </div>
+              </div>
+            )}
+
+            {/* ── Network search results ── */}
+            {networkSearchMode ? (
+              <div className="px-4 py-4 sm:px-6 sm:py-5 md:px-8 md:py-8">
+                <div className="flex items-center gap-3 mb-6">
+                  <button
+                    onClick={() => { cancelNetworkSearch(); setNetworkSearchMode(false); setNetworkSearchQ(''); setNetworkSearchResults([]); }}
+                    className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    返回浏览
+                  </button>
+                  <span className="text-sm text-muted-foreground">·</span>
+                  <span className="text-sm font-medium text-foreground">搜索"{networkSearchQ}"</span>
+                  {networkSearchLoading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />}
                 </div>
 
-                {/* 分类选择，仅在选择书源后出现 */}
-                {selectedSourceId !== null && (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs shrink-0 text-muted-foreground">分类</span>
-                    <Select
-                      value={selectedCategoryUrl ?? ''}
-                      onChange={(v) => {
-                        setSelectedCategoryUrl(v === '' ? null : v);
-                        setNetworkPage(1);
-                      }}
-                      options={[
-                        { value: '', label: '请选择分类' },
-                        ...categories.map((c) => ({ value: c.url, label: c.name })),
-                      ]}
-                      loading={categoriesLoading}
-                    />
+                {networkSearchLoading && networkSearchResults.length === 0 ? (
+                  <div className="flex items-center justify-center h-64">
+                    <div className="h-8 w-8 animate-spin rounded-full border-2 border-muted-foreground/20 border-t-primary" />
                   </div>
+                ) : networkSearchResults.length === 0 ? (
+                  <div className="rounded-[28px] app-glass px-5 py-12 text-center sm:rounded-[32px] sm:px-8 sm:py-16">
+                    <p className="text-lg font-semibold text-foreground">没有找到相关书籍</p>
+                    <p className="mt-2 text-sm text-muted-foreground">换个关键词试试。</p>
+                  </div>
+                ) : viewMode === 'rows' ? (
+                  <NetworkBookTable books={networkSearchResults} onContextAction={openNetworkContextMenu} />
+                ) : (
+                  <NetworkBookGrid books={networkSearchResults} viewMode={viewMode} onContextAction={openNetworkContextMenu} onOpenUnavailable={openNetworkBookUnavailable} />
                 )}
               </div>
-            </div>
-          )}
-
-          {/* ── Network search results ── */}
-          {networkSearchMode ? (
-            <div className="flex-1 min-h-0 overflow-auto px-4 py-5 sm:px-6 md:px-8 md:py-8">
-              <div className="flex items-center gap-3 mb-6">
-                <button
-                  onClick={() => { cancelNetworkSearch(); setNetworkSearchMode(false); setNetworkSearchQ(''); setNetworkSearchResults([]); }}
-                  className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                  返回浏览
-                </button>
-                <span className="text-sm text-muted-foreground">·</span>
-                <span className="text-sm font-medium text-foreground">搜索"{networkSearchQ}"</span>
-                {networkSearchLoading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />}
-              </div>
-
-              {networkSearchLoading && networkSearchResults.length === 0 ? (
-                <div className="flex items-center justify-center h-64">
-                  <div className="h-8 w-8 animate-spin rounded-full border-2 border-muted-foreground/20 border-t-primary" />
-                </div>
-              ) : networkSearchResults.length === 0 ? (
-                <div className="rounded-[28px] app-glass px-5 py-12 text-center sm:rounded-[32px] sm:px-8 sm:py-16">
-                  <p className="text-lg font-semibold text-foreground">没有找到相关书籍</p>
-                  <p className="mt-2 text-sm text-muted-foreground">换个关键词试试。</p>
-                </div>
-              ) : viewMode === 'rows' ? (
-                <NetworkBookTable books={networkSearchResults} onContextAction={openNetworkContextMenu} />
-              ) : (
-                <NetworkBookGrid books={networkSearchResults} viewMode={viewMode} onContextAction={openNetworkContextMenu} onOpenUnavailable={openNetworkBookUnavailable} />
-              )}
-            </div>
-          ) : (
-            /* ── Browse books / empty states ── */
-            <div className="flex-1 min-h-0 overflow-auto flex flex-col">
-              <div className="flex-1 min-h-0 overflow-auto px-4 py-5 sm:px-6 md:px-8 md:py-8">
+            ) : (
+              /* ── Browse books / empty states ── */
+              <div className="px-4 py-4 sm:px-6 sm:py-5 md:px-8 md:py-8">
                 {/* 未选书源 */}
                 {selectedSourceId === null ? (
                   <div className="rounded-[28px] app-glass px-5 py-12 text-center sm:rounded-[32px] sm:px-8 sm:py-16">
@@ -1271,27 +1568,32 @@ export default function LibraryPage() {
                   <NetworkBookGrid books={networkBooks} viewMode={viewMode} onContextAction={openNetworkContextMenu} onOpenUnavailable={openNetworkBookUnavailable} />
                 )}
               </div>
+            )}
+          </div>
 
-              {/* 分页，仅在有书籍时显示 */}
-              {selectedCategoryUrl !== null && !networkBooksLoading && networkBooks.length > 0 && (
-                <div className="flex shrink-0 items-center justify-center gap-3 border-t border-amber-950/10 bg-white/35 px-4 py-4 backdrop-blur-sm sm:px-8 md:py-5">
-                  <button
-                    onClick={() => setNetworkPage(p => Math.max(1, p - 1))}
-                    disabled={networkPage === 1}
-                    className="flex items-center justify-center h-8 px-3 text-sm rounded-sm transition-colors text-muted-foreground hover:bg-muted disabled:opacity-50 disabled:hover:bg-transparent"
-                  >上一页</button>
-                  <span className="text-sm text-muted-foreground">第 {networkPage} 页</span>
-                  <button
-                    onClick={() => setNetworkPage(p => p + 1)}
-                    disabled={networkBooksLoading}
-                    className="flex items-center justify-center h-8 px-3 text-sm rounded-sm transition-colors text-muted-foreground hover:bg-muted disabled:opacity-50 disabled:hover:bg-transparent"
-                  >下一页</button>
-                </div>
-              )}
+          {/* 分页，仅在有书籍时显示 */}
+          {!networkSearchMode && selectedCategoryUrl !== null && !networkBooksLoading && networkBooks.length > 0 && (
+            <div className="flex shrink-0 items-center justify-center gap-3 border-t border-amber-950/10 bg-white/35 px-4 py-4 backdrop-blur-sm sm:px-8 md:py-5">
+              <button
+                onClick={() => setNetworkPage(p => Math.max(1, p - 1))}
+                disabled={networkPage === 1}
+                className="flex items-center justify-center h-8 px-3 text-sm rounded-sm transition-colors text-muted-foreground hover:bg-muted disabled:opacity-50 disabled:hover:bg-transparent"
+              >上一页</button>
+              <span className="text-sm text-muted-foreground">第 {networkPage} 页</span>
+              <button
+                onClick={() => setNetworkPage(p => p + 1)}
+                disabled={networkBooksLoading}
+                className="flex items-center justify-center h-8 px-3 text-sm rounded-sm transition-colors text-muted-foreground hover:bg-muted disabled:opacity-50 disabled:hover:bg-transparent"
+              >下一页</button>
             </div>
           )}
-        </div>
+        </>
       )}
+      <BackToTopButton
+        scrollContainerRef={activeTab === 'local' ? localScrollRef : onlineScrollRef}
+        scrollKey={`${activeTab}-${networkSearchMode}`}
+        elevated={batchMode}
+      />
       <BatchActionBar
         batchMode={batchMode}
         selectedCount={selectedIds.size}

@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation';
 import { Bookmark, Library, Settings, User } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useServerStore } from '@/lib/store/server';
+import { dispatchScrollTopEvent } from '@/lib/browse-scroll';
 
 const primaryTabs = [
   { href: '/shelf', icon: Bookmark, label: '书架' },
@@ -57,6 +58,12 @@ export function TabBar() {
               replace
               href={tab.href}
               aria-current={isActive ? 'page' : undefined}
+              onClick={(e) => {
+                if (isActive) {
+                  e.preventDefault();
+                  dispatchScrollTopEvent(tab.href);
+                }
+              }}
               className={cn(
                 'relative z-[1] flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-1 transition-colors duration-150',
                 isActive ? 'text-primary' : 'text-muted-foreground hover:text-foreground'

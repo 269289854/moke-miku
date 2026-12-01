@@ -7,6 +7,7 @@ import { BookOpen, Bookmark, Library, LogIn, Package, Settings } from 'lucide-re
 import { cn } from '@/lib/utils';
 import { useServerStore } from '@/lib/store/server';
 import { useExtensionStore } from '@/lib/store/extensions';
+import { dispatchScrollTopEvent } from '@/lib/browse-scroll';
 
 let previousSidebarTabIndex: number | null = null;
 
@@ -82,6 +83,12 @@ export function Sidebar() {
               key={item.href}
               href={item.href}
               aria-current={isActive ? 'page' : undefined}
+              onClick={(e) => {
+                if (isActive) {
+                  e.preventDefault();
+                  dispatchScrollTopEvent(item.href);
+                }
+              }}
               className={cn(
                 'relative z-[1] flex h-10 items-center gap-3 px-3 rounded-lg text-sm font-medium transition-colors duration-150',
                 isActive

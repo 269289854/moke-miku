@@ -57,6 +57,7 @@ import {
   type MokeBookSource,
 } from '@/lib/moke-book-source';
 import { useToast } from '@/lib/toast';
+import { useBrowseStateStore } from '@/lib/store/browse-state';
 import { readMokeCacheState, clearCurrentAccountMokeCache } from '@/lib/moke-cache';
 import { notifyStaleContent } from '@/lib/stale-notice';
 
@@ -342,6 +343,7 @@ function DetailContent() {
           state: { ...current.state, wants: nextInShelf },
         } : current);
         setMessage(nextInShelf ? '已加入离线书架。' : '已移出离线书架。');
+        useBrowseStateStore.getState().markShelfDirty();
         return;
       }
       const res = await request(`${serverUrl}/api/book/${book.id}/shelf`, {
@@ -364,6 +366,7 @@ function DetailContent() {
 
       setInShelf(nextInShelf);
       await invalidateBookReadCaches(serverUrl, String(book.id));
+      useBrowseStateStore.getState().markShelfDirty();
       void setOfflineBookShelfState(serverUrl, String(book.id), nextInShelf)
         .catch((error) => console.warn('Failed to cache offline shelf state:', error));
       setBook((current) => current ? {
